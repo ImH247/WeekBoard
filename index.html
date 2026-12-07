@@ -699,12 +699,52 @@
     function hexDarken(hex,amt){const h=hex.replace("#","");const r=Math.max(0,parseInt(h.substring(0,2),16)-amt),g=Math.max(0,parseInt(h.substring(2,4),16)-amt),b=Math.max(0,parseInt(h.substring(4,6),16)-amt);return `rgb(${r},${g},${b})`;}
 
     const CLOUD_KEY_LS="ws_cloud_apikey",CLOUD_BIN_LS="ws_cloud_binid";
+    const GH_TOKEN_LS="ws_gh_token",GH_REPO_LS="ws_gh_repo";
+    const CLOUD_DIRTY_LS="ws_cloud_dirty",CLOUD_BASE_LS="ws_cloud_task_base";
     const ALL_KEYS=[STORAGE_KEY,FIXED_KEY,TODO_KEY,STUDIO_WEEK_TODO_KEY,DAILY_TPL_KEY,DAILY_CHK_KEY,DDAY_KEY,FIXED_PRESET_KEY,WEEK_PLAN_KEY,WEEK_APPLIED_KEY,CURRENT_WEEK_KEY,DARK_KEY,MEMO_KEY];
-    (function(){try{var h=location.hash;if(h.startsWith("#sync=")){var d=atob(h.slice(6)),s=d.indexOf(":");if(s>0){localStorage.setItem(CLOUD_KEY_LS,d.slice(0,s));localStorage.setItem(CLOUD_BIN_LS,d.slice(s+1));}}}catch(e){}})();
-    function makeSyncURL(){var k=localStorage.getItem(CLOUD_KEY_LS),b=localStorage.getItem(CLOUD_BIN_LS);return k&&b?location.origin+location.pathname+"#sync="+btoa(k+":"+b):null;}
-    // Merge task edits against the version this browser last saw, keeping remote completion changes.
     const CLOUD_TASK_KEYS=[TODO_KEY,STUDIO_WEEK_TODO_KEY,DAILY_CHK_KEY];
-    const _cloudTaskBase=new Map();
+    const GH_FILE="weekboard.json",GH_API="https://api.github.com";
+    const own=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);
+    function cloudStored(k){try{return localStorage.getItem(k);}catch(_){return null;}}
+    function cloudGitHubEnabled(){return !!(cloudStored(GH_TOKEN_LS)&&cloudStored(GH_REPO_LS));}
+    function cloudEnabled(){return cloudGitHubEnabled()||!!(cloudStored(CLOUD_KEY_LS)&&cloudStored(CLOUD_BIN_LS));}
+    function cloudConfig(){return cloudGitHubEnabled()?{kind:"github",repo:cloudStored(GH_REPO_LS),token:cloudStored(GH_TOKEN_LS)}:{kind:"legacy",key:cloudStored(CLOUD_KEY_LS),bin:cloudStored(CLOUD_BIN_LS)};}
+    function cloudSame(c){return JSON.stringify(c)===JSON.stringify(cloudConfig());}
+    function cloudRepoValid(r){return typeof r==="string"&&/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(r)&&!/[\/]\.{1,2}$/.test(r);}
+    function cloudTokenValid(t){return typeof t==="string"&&t.length>0&&t.length<=2048&&!/[\s\x00-\x1f\x7f]/.test(t);}
+    function cloudB64(s){return btoa(Array.from(new TextEncoder().encode(s),b=>String.fromCharCode(b)).join(""));}
+    function cloudUnB64(s){return new TextDecoder("utf-8",{fatal:true}).decode(Uint8Array.from(atob(s.replace(/\s/g,"")),c=>c.charCodeAt(0)));}
+    var _cloudError="",_cloudGeneration=0,_st=null,_cloudPushing=false,_cloudRetry=0,_cloudPulling=false;
+    function cloudError(){return _cloudError;}
+    function cloudFail(error){_cloudError=error&&error.message?error.message:"동기화하지 못했어요. 연결 상태를 확인해 주세요.";window.dispatchEvent(new Event("sync-error"));}
+    function cloudDone(){_cloudError="";window._lastSync=new Date().toLocaleTimeString();window.dispatchEvent(new Event("sync-done"));}
+    function cloudJSON(k,fallback){try{return JSON.parse(cloudStored(k))??fallback;}catch(_){return fallback;}}
+    const savedCloudDirty=cloudJSON(CLOUD_DIRTY_LS,[]);
+    const _cloudDirty=new Set((Array.isArray(savedCloudDirty)?savedCloudDirty:[]).filter(k=>ALL_KEYS.includes(k))),_cloudInFlight=new Set();
+    const _cloudTaskBase=new Map(Object.entries(cloudJSON(CLOUD_BASE_LS,{})).filter(([k,v])=>CLOUD_TASK_KEYS.includes(k)&&(v===null||typeof v==="string")));
+    function persistCloudState(){try{localStorage.setItem(CLOUD_DIRTY_LS,JSON.stringify([...new Set([..._cloudDirty,..._cloudInFlight])]));localStorage.setItem(CLOUD_BASE_LS,JSON.stringify(Object.fromEntries(_cloudTaskBase)));}catch(_){}}
+    (function(){
+      const hash=location.hash;
+      if(!hash.startsWith("#gh=")&&!hash.startsWith("#sync="))return;
+      try{
+        if(hash.startsWith("#gh=")){
+          const c=JSON.parse(cloudUnB64(decodeURIComponent(hash.slice(4))));
+          if(!c||!cloudRepoValid(c.r)||!cloudTokenValid(c.t))throw new Error("동기화 링크가 올바르지 않아요. 저장소와 토큰을 다시 입력해 주세요.");
+          localStorage.setItem(GH_TOKEN_LS,c.t);localStorage.setItem(GH_REPO_LS,c.r);
+        }else{
+          const data=atob(hash.slice(6)),split=data.indexOf(":");
+          if(split<1||!data.slice(split+1))throw new Error("예전 동기화 링크가 올바르지 않아요.");
+          localStorage.setItem(CLOUD_KEY_LS,data.slice(0,split));localStorage.setItem(CLOUD_BIN_LS,data.slice(split+1));
+        }
+      }catch(error){cloudFail(error);}
+      finally{history.replaceState(null,"",location.pathname+location.search);}
+    })();
+    function makeSyncURL(){
+      const c=cloudConfig();
+      if(c.kind==="github")return location.origin+location.pathname+"#gh="+encodeURIComponent(cloudB64(JSON.stringify({r:c.repo,t:c.token})));
+      return c.key&&c.bin?location.origin+location.pathname+"#sync="+btoa(c.key+":"+c.bin):null;
+    }
+    // Merge task edits against the version this browser last saw, keeping remote completion changes.
     function mergeTaskRows(base,local,remote){
       const before=new Map(base.map(t=>[t.id,t])),mine=new Map(local.map(t=>[t.id,t]));
       const result=remote.filter(t=>!before.has(t.id)||mine.has(t.id)).map(t=>{
@@ -734,82 +774,185 @@
       return JSON.stringify({dateKey:l.dateKey,checks:{...rc,...patch}});
     }
     function notifyCloudTasks(){window.dispatchEvent(new Event("ws-tasks-updated"));}
-    var _st=null,_cloudDirty=new Set(),_cloudPushing=false,_cloudRetry=0,_cloudTaskPulling=false;
-    function markCloudDirty(changedKey){
-      if(changedKey)_cloudDirty.add(changedKey);
-      else ALL_KEYS.forEach(function(x){_cloudDirty.add(x);});
-    }
-    async function flushCloudPush(){
-      if(_cloudPushing)return;
-      var k=localStorage.getItem(CLOUD_KEY_LS),b=localStorage.getItem(CLOUD_BIN_LS);
-      if(!k||!b||_cloudDirty.size===0)return;
-      var keys=Array.from(_cloudDirty),sent=new Map(keys.map(x=>[x,localStorage.getItem(x)]));
-      keys.forEach(function(x){_cloudDirty.delete(x);});
-      _cloudPushing=true;
-      try{
-        // Read the newest cloud record first, then replace only locally changed keys.
-        // This prevents a fixed-schedule edit on one device from overwriting a newer
-        // weekly snapshot uploaded by another device (and vice versa).
-        var rr=await fetch("https://api.jsonbin.io/v3/b/"+b+"/latest",{headers:{"X-Master-Key":k}});
-        if(!rr.ok)throw new Error("cloud read failed");
-        var rj=await rr.json(),blob=(rj.record&&typeof rj.record==="object")?{...rj.record}:{};
-        keys.forEach(function(x){
-          var v=sent.get(x);
-          if(CLOUD_TASK_KEYS.includes(x)&&_cloudTaskBase.has(x))v=mergeTaskValue(x,_cloudTaskBase.get(x),v,blob[x]);
-          if(v===null)delete blob[x];else blob[x]=v;
-        });
-        var wr=await fetch("https://api.jsonbin.io/v3/b/"+b,{method:"PUT",headers:{"Content-Type":"application/json","X-Master-Key":k},body:JSON.stringify(blob)});
-        if(!wr.ok)throw new Error("cloud write failed");
-        keys.filter(x=>CLOUD_TASK_KEYS.includes(x)).forEach(x=>{
-          const current=localStorage.getItem(x),merged=blob[x]??null;
-          const next=current===sent.get(x)?merged:mergeTaskValue(x,sent.get(x),current,merged);
-          if(next==null)localStorage.removeItem(x);else localStorage.setItem(x,next);
-          _cloudTaskBase.set(x,merged);
-        });
-        notifyCloudTasks();
-        _cloudRetry=0;
-        window._lastSync=new Date().toLocaleTimeString();
-        window.dispatchEvent(new Event("sync-done"));
-      }catch(e){
-        keys.forEach(function(x){_cloudDirty.add(x);});
-        _cloudRetry+=1;
-      }finally{
-        _cloudPushing=false;
-        if(_cloudDirty.size&&_cloudRetry<=3){clearTimeout(_st);_st=setTimeout(flushCloudPush,Math.min(12000,1500*Math.pow(2,_cloudRetry)));}
+    function cloudRecord(value){
+      if(!value||typeof value!=="object"||Array.isArray(value))throw new Error("동기화 파일 형식이 올바르지 않아요. 기존 파일은 변경하지 않았어요.");
+      const record={};
+      for(const key of ALL_KEYS){
+        if(!own(value,key))continue;
+        const raw=value[key];
+        if(typeof raw!=="string")throw new Error("동기화 파일의 일정 데이터 형식이 올바르지 않아요.");
+        if(CLOUD_TASK_KEYS.includes(key)){
+          let data;try{data=JSON.parse(raw);}catch(_){throw new Error("동기화 파일의 할 일 데이터를 읽을 수 없어요.");}
+          if(key===TODO_KEY&&!Array.isArray(data)||key===STUDIO_WEEK_TODO_KEY&&(!data||typeof data!=="object")||key===DAILY_CHK_KEY&&(!data||typeof data!=="object"||Array.isArray(data)))throw new Error("동기화 파일의 할 일 데이터 형식이 올바르지 않아요.");
+        }
+        record[key]=raw;
       }
+      return record;
     }
-    function cloudPush(changedKey){markCloudDirty(changedKey);_cloudRetry=0;clearTimeout(_st);_st=setTimeout(flushCloudPush,1500);}
-    async function cloudPushNow(){markCloudDirty();_cloudRetry=0;clearTimeout(_st);while(_cloudPushing)await new Promise(function(resolve){setTimeout(resolve,50);});await flushCloudPush();}
-    async function cloudPull(){var k=localStorage.getItem(CLOUD_KEY_LS),b=localStorage.getItem(CLOUD_BIN_LS);if(!k||!b)return false;try{var r=await fetch("https://api.jsonbin.io/v3/b/"+b+"/latest",{headers:{"X-Master-Key":k}});if(!r.ok)return false;var j=await r.json();if(j.record){Object.entries(j.record).forEach(function(e){localStorage.setItem(e[0],e[1]);});CLOUD_TASK_KEYS.forEach(key=>{if(!(key in j.record))localStorage.removeItem(key);_cloudTaskBase.set(key,j.record[key]??null);});notifyCloudTasks();if(Object.prototype.hasOwnProperty.call(j.record,STORAGE_KEY)&&!Object.prototype.hasOwnProperty.call(j.record,CURRENT_WEEK_KEY))localStorage.removeItem(CURRENT_WEEK_KEY);return true;}}catch(e){}return false;}
-    async function cloudInit(apiKey){try{var r=await fetch("https://api.jsonbin.io/v3/b",{method:"POST",headers:{"Content-Type":"application/json","X-Master-Key":apiKey,"X-Bin-Name":"weekly-scheduler"},body:JSON.stringify({_init:true})});var j=await r.json();if(j.metadata&&j.metadata.id){localStorage.setItem(CLOUD_KEY_LS,apiKey);localStorage.setItem(CLOUD_BIN_LS,j.metadata.id);await cloudPushNow();return j.metadata.id;}}catch(e){}return null;}
-
+    function cloudLocal(){return cloudRecord(Object.fromEntries(ALL_KEYS.map(k=>[k,cloudStored(k)]).filter(([,v])=>v!==null)));}
+    function cloudHTTP(status,operation){
+      const message=status===401?"토큰이 올바르지 않거나 만료됐어요.":status===403?"저장소의 Contents 읽기·쓰기 권한을 확인해 주세요. GitHub 요청 한도에 도달했을 수도 있어요.":status===404?"저장소를 찾을 수 없어요. 이름과 토큰의 저장소 접근 권한을 확인해 주세요.":status===409?"다른 기기에서도 수정 중이에요. 잠시 후 다시 동기화해 주세요.":`GitHub ${operation}에 실패했어요 (${status}).`;
+      const error=new Error(message);error.status=status;return error;
+    }
+    async function cloudGH(c,path,options={}){
+      try{return await fetch(GH_API+path,{cache:"no-store",...options,headers:{Accept:"application/vnd.github+json",Authorization:"Bearer "+c.token,"X-GitHub-Api-Version":"2022-11-28",...options.headers},signal:AbortSignal.timeout(20000)});}
+      catch(_){throw new Error("GitHub에 연결하지 못했어요. 인터넷 연결을 확인해 주세요.");}
+    }
+    async function cloudPrivate(c){
+      if(!cloudRepoValid(c.repo)||!cloudTokenValid(c.token))throw new Error("저장소는 아이디/저장소 형식으로, 토큰은 빈칸 없이 입력해 주세요.");
+      const r=await cloudGH(c,"/repos/"+c.repo);if(!r.ok)throw cloudHTTP(r.status,"저장소 확인");
+      const info=await r.json();
+      if(!info.private)throw new Error("공개 저장소에는 개인 일정을 저장할 수 없어요. 비공개(Private) 저장소를 선택해 주세요.");
+      if(info.permissions&&info.permissions.push===false)throw new Error("이 저장소에 쓸 권한이 없어요. Contents 읽기·쓰기 권한을 확인해 주세요.");
+      return info;
+    }
+    async function cloudRead(c){
+      if(c.kind==="legacy"){
+        let r;try{r=await fetch("https://api.jsonbin.io/v3/b/"+encodeURIComponent(c.bin)+"/latest",{cache:"no-store",headers:{"X-Master-Key":c.key},signal:AbortSignal.timeout(20000)});}catch(_){throw new Error("기존 JSONBin 일정에 연결하지 못했어요. 기존 연결과 데이터는 그대로 유지했어요.");}
+        if(!r.ok)throw new Error("기존 JSONBin 일정을 읽지 못했어요. 기존 API 키와 연결 상태를 확인해 주세요.");
+        return {record:cloudRecord((await r.json()).record),sha:null};
+      }
+      const r=await cloudGH(c,"/repos/"+c.repo+"/contents/"+GH_FILE);
+      if(r.status===404)return {record:{},sha:null,missing:true};
+      if(!r.ok)throw cloudHTTP(r.status,"일정 불러오기");
+      const file=await r.json();
+      if(file.encoding!=="base64"||typeof file.content!=="string"||typeof file.sha!=="string")throw new Error("weekboard.json을 읽을 수 없어요. 일반 JSON 파일인지 확인해 주세요.");
+      let value;try{value=JSON.parse(cloudUnB64(file.content));}catch(_){throw new Error("weekboard.json 내용이 올바른 JSON이 아니에요. 기존 파일은 변경하지 않았어요.");}
+      return {record:cloudRecord(value),sha:file.sha};
+    }
+    async function cloudWrite(c,record,sha){
+      if(c.kind==="legacy"){
+        let r;try{r=await fetch("https://api.jsonbin.io/v3/b/"+encodeURIComponent(c.bin),{method:"PUT",headers:{"Content-Type":"application/json","X-Master-Key":c.key},body:JSON.stringify(record),signal:AbortSignal.timeout(20000)});}catch(_){throw new Error("JSONBin에 저장하지 못했어요. 이 기기의 변경 내용은 남겨 두었어요.");}
+        if(!r.ok)throw new Error("JSONBin에 저장하지 못했어요. API 키와 연결 상태를 확인해 주세요.");
+        return;
+      }
+      const body={message:"WeekBoard 동기화",content:cloudB64(JSON.stringify(cloudRecord(record),null,2)+"\n")};
+      if(sha)body.sha=sha;
+      const r=await cloudGH(c,"/repos/"+c.repo+"/contents/"+GH_FILE,{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+      if(!r.ok)throw cloudHTTP(r.status,"일정 저장");
+    }
+    function markCloudDirty(key){if(key&&ALL_KEYS.includes(key))_cloudDirty.add(key);else if(!key)ALL_KEYS.forEach(k=>_cloudDirty.add(k));persistCloudState();}
+    function cloudQueue(){clearTimeout(_st);if(cloudEnabled()&&_cloudDirty.size&&_cloudRetry<=3)_st=setTimeout(flushCloudPush,Math.min(12000,1500*Math.pow(2,_cloudRetry)));}
+    function cloudCurrent(c,generation){if(generation!==_cloudGeneration||!cloudSame(c))throw new Error("동기화 연결이 변경되어 이전 작업을 중단했어요.");}
+    async function flushCloudPush(){
+      if(_cloudPushing||_cloudPulling||!cloudEnabled())return false;
+      if(!_cloudDirty.size)return true;
+      const c=cloudConfig(),generation=_cloudGeneration,keys=[..._cloudDirty],sent=new Map(keys.map(k=>[k,cloudStored(k)])),bases=new Map(_cloudTaskBase);
+      keys.forEach(k=>{_cloudInFlight.add(k);_cloudDirty.delete(k);});persistCloudState();_cloudPushing=true;
+      try{
+        if(c.kind==="github")await cloudPrivate(c);
+        let merged;
+        for(let attempt=0;attempt<3;attempt++){
+          const latest=await cloudRead(c);cloudCurrent(c,generation);merged={...latest.record};
+          for(const key of keys){
+            let value=sent.get(key);
+            if(CLOUD_TASK_KEYS.includes(key)&&bases.has(key))value=mergeTaskValue(key,bases.get(key),value,merged[key]);
+            if(value==null)delete merged[key];else merged[key]=value;
+          }
+          cloudRecord(merged);cloudCurrent(c,generation);
+          try{await cloudWrite(c,merged,latest.sha);break;}catch(error){if(error.status!==409||attempt===2)throw error;}
+        }
+        cloudCurrent(c,generation);
+        for(const key of keys){
+          if(!CLOUD_TASK_KEYS.includes(key))continue;
+          const current=cloudStored(key),remote=merged[key]??null,next=current===sent.get(key)?remote:mergeTaskValue(key,sent.get(key),current,remote);
+          if(next===null)localStorage.removeItem(key);else localStorage.setItem(key,next);
+          _cloudTaskBase.set(key,remote);
+          if(next!==remote)_cloudDirty.add(key);
+        }
+        _cloudRetry=0;persistCloudState();notifyCloudTasks();cloudDone();return true;
+      }catch(error){keys.forEach(k=>_cloudDirty.add(k));_cloudRetry++;persistCloudState();cloudFail(error);return false;}
+      finally{keys.forEach(k=>_cloudInFlight.delete(k));persistCloudState();_cloudPushing=false;if(generation===_cloudGeneration&&cloudSame(c))cloudQueue();}
+    }
+    function cloudPush(key){markCloudDirty(key);_cloudRetry=0;clearTimeout(_st);if(cloudEnabled())_st=setTimeout(flushCloudPush,1500);}
+    async function cloudPushNow(markAll=true){if(markAll)markCloudDirty();_cloudRetry=0;clearTimeout(_st);while(_cloudPushing||_cloudPulling)await new Promise(resolve=>setTimeout(resolve,50));return !_cloudDirty.size||await flushCloudPush();}
+    function cloudApply(record,keys=ALL_KEYS){
+      let changed=false;
+      for(const key of keys){
+        if(_cloudDirty.has(key)||_cloudInFlight.has(key))continue;
+        const value=record[key]??null;
+        if(value!==cloudStored(key)){if(value===null)localStorage.removeItem(key);else localStorage.setItem(key,value);changed=true;}
+        if(CLOUD_TASK_KEYS.includes(key))_cloudTaskBase.set(key,value);
+      }
+      persistCloudState();if(changed)notifyCloudTasks();
+    }
+    async function cloudPull(){
+      if(!cloudEnabled())return false;
+      if(_cloudPushing||_cloudPulling){cloudFail(new Error("동기화 중이에요. 잠시 후 다시 불러와 주세요."));return false;}
+      const c=cloudConfig(),generation=_cloudGeneration;_cloudPulling=true;
+      try{if(c.kind==="github")await cloudPrivate(c);const latest=await cloudRead(c);cloudCurrent(c,generation);if(latest.missing)throw new Error("weekboard.json이 없어 이 기기의 일정을 유지했어요. 동기화 연결을 다시 확인해 주세요.");if(_cloudPushing)throw new Error("동기화 중이에요. 잠시 후 다시 불러와 주세요.");cloudApply(latest.record);cloudDone();return true;}
+      catch(error){cloudFail(error);return false;}
+      finally{_cloudPulling=false;if(generation===_cloudGeneration&&cloudSame(c))cloudQueue();}
+    }
+    function cloudMergeUnknown(key,local,remote){
+      if(key!==DAILY_CHK_KEY)return mergeTaskValue(key,null,local,remote);
+      const l=JSON.parse(local),r=JSON.parse(remote);
+      if(l.dateKey!==r.dateKey)return l.dateKey>r.dateKey?local:remote;
+      return JSON.stringify({dateKey:r.dateKey,checks:{...l.checks,...r.checks}});
+    }
+    function cloudMergeConnect(remote,source,bases,dirty){
+      const record={...remote};
+      for(const key of ALL_KEYS){
+        if(!own(source,key)){if(dirty.has(key))delete record[key];continue;}
+        const value=source[key];
+        if(!own(record,key)||record[key]===value){record[key]=value;continue;}
+        if(CLOUD_TASK_KEYS.includes(key))record[key]=bases.has(key)?mergeTaskValue(key,bases.get(key),value,record[key]):cloudMergeUnknown(key,value,record[key]);
+        else if(dirty.has(key))record[key]=value;
+      }
+      return cloudRecord(record);
+    }
+    async function cloudInit(repo,token){
+      if(_cloudPushing||_cloudPulling){cloudFail(new Error("동기화 중이에요. 잠시 후 다시 연결해 주세요."));return null;}
+      const previous=cloudConfig(),generation=++_cloudGeneration;
+      const c={kind:"github",repo:String(repo||"").trim(),token:String(token||"").trim()};
+      _cloudPushing=true;clearTimeout(_st);
+      try{
+        if(!cloudTokenValid(c.token))throw new Error("GitHub 토큰을 빈칸 없이 입력해 주세요.");
+        if(/^[A-Za-z0-9_.-]+$/.test(c.repo)&&!/^\.{1,2}$/.test(c.repo)){
+          const r=await cloudGH(c,"/user");if(!r.ok)throw cloudHTTP(r.status,"계정 확인");c.repo=(await r.json()).login+"/"+c.repo;
+        }
+        const info=await cloudPrivate(c);if(cloudRepoValid(info.full_name))c.repo=info.full_name;
+        const local=cloudLocal(),sent=new Map(ALL_KEYS.map(k=>[k,cloudStored(k)])),dirty=new Set(_cloudDirty),bases=new Map(_cloudTaskBase);
+        let source=local;
+        const legacyKey=cloudStored(CLOUD_KEY_LS),legacyBin=cloudStored(CLOUD_BIN_LS);
+        if(legacyKey&&legacyBin){const legacy=await cloudRead({kind:"legacy",key:legacyKey,bin:legacyBin});source=cloudMergeConnect(legacy.record,local,bases,dirty);}
+        let merged;
+        for(let attempt=0;attempt<3;attempt++){
+          const latest=await cloudRead(c);cloudCurrent(previous,generation);merged=cloudMergeConnect(latest.record,source,bases,dirty);
+          try{await cloudWrite(c,merged,latest.sha);break;}catch(error){if(error.status!==409||attempt===2)throw error;}
+        }
+        cloudCurrent(previous,generation);
+        for(const key of ALL_KEYS){
+          const current=cloudStored(key),remote=merged[key]??null;
+          if(current===sent.get(key)){
+            if(remote===null)localStorage.removeItem(key);else localStorage.setItem(key,remote);
+            _cloudDirty.delete(key);
+          }else if(CLOUD_TASK_KEYS.includes(key)){
+            const next=mergeTaskValue(key,sent.get(key),current,remote);
+            if(next==null)localStorage.removeItem(key);else localStorage.setItem(key,next);
+            _cloudDirty.add(key);
+          }else _cloudDirty.add(key);
+          if(CLOUD_TASK_KEYS.includes(key))_cloudTaskBase.set(key,remote);
+        }
+        localStorage.setItem(GH_TOKEN_LS,c.token);localStorage.setItem(GH_REPO_LS,c.repo);
+        localStorage.removeItem(CLOUD_KEY_LS);localStorage.removeItem(CLOUD_BIN_LS);
+        _cloudGeneration++;_cloudRetry=0;persistCloudState();notifyCloudTasks();cloudDone();return c.repo;
+      }catch(error){cloudFail(error);return null;}
+      finally{_cloudPushing=false;if(generation===_cloudGeneration||cloudSame(c))cloudQueue();}
+    }
+    function disconnectCloud(){
+      _cloudGeneration++;clearTimeout(_st);_st=null;_cloudRetry=0;
+      [GH_TOKEN_LS,GH_REPO_LS,CLOUD_KEY_LS,CLOUD_BIN_LS].forEach(k=>localStorage.removeItem(k));_cloudError="";
+    }
     const sto={
       get(k){try{const v=localStorage.getItem(k);return v?{value:v}:null;}catch(_){return null;}},
-      set(k,v){try{if(CLOUD_TASK_KEYS.includes(k)&&!_cloudTaskBase.has(k))_cloudTaskBase.set(k,localStorage.getItem(k));localStorage.setItem(k,v);cloudPush(k);}catch(_){}}
+      set(k,v){try{if(localStorage.getItem(k)===v)return;if(CLOUD_TASK_KEYS.includes(k)&&!_cloudTaskBase.has(k))_cloudTaskBase.set(k,localStorage.getItem(k));localStorage.setItem(k,v);cloudPush(k);}catch(error){cloudFail(error);}}
     };
-
     async function pullCloudTasks(){
-      if(document.hidden||_cloudPushing||_cloudTaskPulling||_cloudDirty.size)return;
-      const k=localStorage.getItem(CLOUD_KEY_LS),b=localStorage.getItem(CLOUD_BIN_LS);
-      if(!k||!b)return;
-      _cloudTaskPulling=true;
-      try{
-        const response=await fetch("https://api.jsonbin.io/v3/b/"+b+"/latest",{headers:{"X-Master-Key":k},signal:AbortSignal.timeout(15000)});
-        if(!response.ok)return;
-        const {record}=await response.json();
-        if(!record||_cloudPushing||_cloudDirty.size||b!==localStorage.getItem(CLOUD_BIN_LS)||k!==localStorage.getItem(CLOUD_KEY_LS))return;
-        let changed=false;
-        for(const key of CLOUD_TASK_KEYS){
-          const value=record[key]??null;
-          if(value!==null)JSON.parse(value); // Reject malformed values before replacing this task list.
-          if(value!==localStorage.getItem(key)){
-            if(value===null)localStorage.removeItem(key);else localStorage.setItem(key,value);
-            changed=true;
-          }
-          _cloudTaskBase.set(key,value);
-        }
-        if(changed)notifyCloudTasks();
-      }catch(_){}finally{_cloudTaskPulling=false;}
+      if(document.hidden||_cloudPushing||_cloudPulling||_cloudDirty.size||!cloudEnabled())return;
+      const c=cloudConfig(),generation=_cloudGeneration;_cloudPulling=true;
+      try{if(c.kind==="github")await cloudPrivate(c);const latest=await cloudRead(c);cloudCurrent(c,generation);if(latest.missing)throw new Error("weekboard.json을 찾을 수 없어 이 기기의 할 일을 유지했어요.");if(!_cloudPushing&&!_cloudDirty.size)cloudApply(latest.record,CLOUD_TASK_KEYS);}
+      catch(error){cloudFail(error);}finally{_cloudPulling=false;if(generation===_cloudGeneration&&cloudSame(c))cloudQueue();}
     }
 
     /* ===== Schedule conflict detection & auto-arrangement ===== */
@@ -1913,9 +2056,10 @@
       const [isMobile,setIsMobile]=useState(window.innerWidth<768);
       const [mobileView,setMobileView]=useState("timetable");
       const [cloudModal,setCloudModal]=useState(false);
-      const [cloudKey,setCloudKey]=useState(localStorage.getItem(CLOUD_KEY_LS)||"");
-      const [cloudBin,setCloudBin]=useState(localStorage.getItem(CLOUD_BIN_LS)||"");
-      const [syncMsg,setSyncMsg]=useState("");
+      const [cloudKey,setCloudKey]=useState(localStorage.getItem(GH_TOKEN_LS)||"");
+      const [cloudRepo,setCloudRepo]=useState(localStorage.getItem(GH_REPO_LS)||"ImH247/moneyboard");
+      const [cloudBusy,setCloudBusy]=useState(false);
+      const [syncMsg,setSyncMsg]=useState(cloudError());
       const [cloudReady,setCloudReady]=useState(false);
       const [ddays,setDdays]=useState([]);
       const [todosList,setTodosList]=useState([]);
@@ -1944,30 +2088,34 @@
 
       useEffect(function(){
         var h=function(){setSyncMsg("✓ "+window._lastSync);};
+        var err=function(){setSyncMsg(cloudError());};
         var r=function(){setIsMobile(window.innerWidth<768);};
         window.addEventListener("sync-done",h);
+        window.addEventListener("sync-error",err);
         window.addEventListener("resize",r);
         var nt=setInterval(function(){setNowTick(function(x){return x+1;});},60000);
-        return function(){window.removeEventListener("sync-done",h);window.removeEventListener("resize",r);clearInterval(nt);};
+        return function(){window.removeEventListener("sync-done",h);window.removeEventListener("sync-error",err);window.removeEventListener("resize",r);clearInterval(nt);};
       },[]);
 
       useEffect(function(){
         (async function(){
           var pullOk=true;
-          if(localStorage.getItem(CLOUD_KEY_LS)&&localStorage.getItem(CLOUD_BIN_LS)){
+          if(cloudEnabled()){
             setSyncMsg("동기화 중...");
             pullOk=await cloudPull();
             setSyncMsg(pullOk?"✓ 불러옴":"동기화 실패 · 이 기기의 일정으로 열었습니다.");
           }
           window._cloudPullFailed=!pullOk;
+          if(!cloudEnabled()&&localStorage.getItem(DARK_KEY)===null)localStorage.setItem(DARK_KEY,"0");
+          setDark(localStorage.getItem(DARK_KEY)==="1");
           setCloudReady(true);
         })();
       },[]);
 
       useEffect(()=>{
         document.documentElement.classList.toggle("dark",dark);
-        sto.set(DARK_KEY,dark?"1":"0");
-      },[dark]);
+        if(cloudReady)sto.set(DARK_KEY,dark?"1":"0");
+      },[dark,cloudReady]);
       useEffect(()=>{
         if(!cloudReady)return;
         const tick=setInterval(pullCloudTasks,60000);
@@ -2014,7 +2162,7 @@
         const hasCurrentSnapshot=storedSnapshotWeek===weekKey||hasLegacyCurrentSnapshot;
         const persistLoadedSnapshot=()=>{
           const data=JSON.stringify(weekly);
-          if(window._cloudPullFailed){
+          if(window._cloudPullFailed||!cloudEnabled()){
             // Keep working locally after a temporary pull failure, but do not
             // overwrite newer cloud data until the user makes an actual edit.
             localStorage.setItem(STORAGE_KEY,data);
@@ -2208,7 +2356,7 @@
       function setNav(v){if(v==="fixed"){setTab("fixed");return;}setTab("weekly");setMainView(v==="month"?"month":"timetable");}
       function goWeek(n){openWeekPage(fmtWK(addDays(viewWeekStart,7*n)));}
       const isFutureWeek=viewWeekKey>weekKey;
-      const syncTitle=cloudBin?`클라우드 동기화 켜짐${syncMsg?` (${syncMsg})`:""}`:"클라우드 동기화 설정";
+      const syncTitle=cloudEnabled()?`${cloudGitHubEnabled()?"GitHub":"JSONBin"} 동기화 켜짐${syncMsg?` (${syncMsg})`:""}`:"GitHub 동기화 설정";
 
       function renderWeekNav(){
         return (
@@ -2223,7 +2371,7 @@
         return <button type="button" className={cx("icon-btn theme-btn",cls)} onClick={toggleDarkMode} aria-pressed={dark} aria-label={dark?"라이트 모드로 전환":"다크 모드로 전환"} title={dark?"라이트 모드":"다크 모드"}><Icon name={dark?"sun":"moon"}/></button>;
       }
       function renderCloudBtn(cls){
-        return <button type="button" className={cx("icon-btn cloud-btn",cloudBin&&"is-on",cls)} onClick={()=>setCloudModal(true)} aria-label={syncTitle} title={syncTitle}><Icon name="cloud"/></button>;
+        return <button type="button" className={cx("icon-btn cloud-btn",cloudEnabled()&&"is-on",cls)} onClick={()=>setCloudModal(true)} aria-label={syncTitle} title={syncTitle}><Icon name="cloud"/></button>;
       }
       function moveSchedule(s,patch){
         const prev=activeSchedules;
@@ -2370,51 +2518,61 @@
         );
       }
 
+      async function connectGitHub(repo,token){
+        setCloudBusy(true);
+        setSyncMsg("기존 일정을 GitHub로 연결하는 중...");
+        try{
+          const connected=await cloudInit(repo,token);
+          if(!connected)throw new Error(cloudError()||"연결하지 못했습니다. 저장소와 토큰을 확인해 주세요.");
+          setCloudRepo(connected);
+          setCloudKey("");
+          window.location.reload();
+        }catch(error){setSyncMsg(error.message);}
+        finally{setCloudBusy(false);}
+      }
+
       function renderCloud(){
         if(!cloudModal)return null;
+        const connected=cloudGitHubEnabled();
+        const canUseMoneyBoard=localStorage.getItem("mb_gh_repo")==="ImH247/moneyboard"&&!!localStorage.getItem("mb_gh_token");
         return (
-          <div className="modal-backdrop" onClick={function(){setCloudModal(false);}}>
-            <div className="modal modal-cloud" role="dialog" aria-modal="true" aria-labelledby="cloud-title" onClick={function(e){e.stopPropagation();}}>
+          <div className="modal-backdrop" onClick={()=>{if(!cloudBusy)setCloudModal(false);}}>
+            <div className="modal modal-cloud" role="dialog" aria-modal="true" aria-labelledby="cloud-title" onClick={e=>e.stopPropagation()}>
               <div className="modal-head">
-                <h2 className="modal-title" id="cloud-title">클라우드 동기화</h2>
-                <span className="modal-sub">{cloudBin?"연결됨":"연결 안 됨"}</span>
-                <button type="button" className="icon-btn modal-close" onClick={function(){setCloudModal(false);}} aria-label="닫기"><Icon name="x"/></button>
+                <h2 className="modal-title" id="cloud-title">GitHub 동기화</h2>
+                <span className="modal-sub">{connected?"연결됨":"연결 설정"}</span>
+                <button type="button" className="icon-btn modal-close" disabled={cloudBusy} onClick={()=>setCloudModal(false)} aria-label="닫기"><Icon name="x"/></button>
               </div>
               <div className="modal-body">
-                <p className="modal-text">다른 기기에서도 일정을 동기화하려면 JSONBin.io의 API 키가 필요합니다.</p>
-                <ol className="steps">
-                  <li>jsonbin.io에 접속해 무료로 회원가입</li>
-                  <li>로그인 후 오른쪽 위 프로필 아이콘에서 API Keys 열기</li>
-                  <li>표시되는 키를 복사해 아래에 붙여넣기</li>
-                </ol>
-                <label className="field"><span className="field-label">API 키</span>
-                  <input className="input" value={cloudKey} onChange={function(e){setCloudKey(e.target.value);}} placeholder="API 키 붙여넣기"/>
-                </label>
+                <p className="modal-text">일정은 비공개 GitHub 저장소의 weekboard.json에 저장해요. MoneyBoard와 같은 저장소를 써도 가계부 파일과 별도로 보관됩니다.</p>
+                {connected?<p className="notice">연결된 저장소: <b>{localStorage.getItem(GH_REPO_LS)}</b></p>:<>
+                  {localStorage.getItem(CLOUD_KEY_LS)&&localStorage.getItem(CLOUD_BIN_LS)&&<p className="notice">기존 JSONBin 연결을 사용 중입니다. GitHub로 일정 이전이 성공한 뒤 이 기기의 연결을 전환해요.</p>}
+                  {canUseMoneyBoard&&<button type="button" className="btn btn-primary" disabled={cloudBusy} onClick={()=>connectGitHub("ImH247/moneyboard",localStorage.getItem("mb_gh_token"))}>MoneyBoard 연결 사용</button>}
+                  <label className="field"><span className="field-label">비공개 저장소</span>
+                    <input className="input" value={cloudRepo} disabled={cloudBusy} onChange={e=>setCloudRepo(e.target.value)} placeholder="아이디/저장소" autoComplete="off" spellCheck={false}/>
+                  </label>
+                  <label className="field"><span className="field-label">GitHub 토큰</span>
+                    <input className="input" type="password" value={cloudKey} disabled={cloudBusy} onChange={e=>setCloudKey(e.target.value)} placeholder="기존 MoneyBoard 토큰" autoComplete="off" spellCheck={false}/>
+                  </label>
+                  <p className="modal-text">이 저장소의 Contents 읽기·쓰기 권한이 있는 기존 토큰을 사용할 수 있어요. 공개 저장소에는 연결하지 않습니다.</p>
+                </>}
                 {syncMsg&&<p className="sync-msg" role="status">{syncMsg}</p>}
-                {cloudBin&&(
-                  <div className="sync-link">
-                    <div className="sl-title"><Icon name="link" size={15}/>동기화 링크</div>
-                    <p className="sl-desc">아래 링크를 다른 기기 브라우저에 붙여넣으면 자동으로 동기화됩니다.</p>
-                    <div className="sl-row">
-                      <input className="input" value={makeSyncURL()||""} readOnly onFocus={function(e){e.target.select();}} aria-label="동기화 링크"/>
-                      <button type="button" className="btn btn-primary" onClick={function(){var u=makeSyncURL();if(u&&navigator.clipboard){navigator.clipboard.writeText(u);setSyncMsg("링크 복사됨!");}}}>복사</button>
-                    </div>
-                  </div>
-                )}
+                {connected&&<div className="sync-link">
+                  <div className="sl-title"><Icon name="link" size={15}/>다른 기기 연결</div>
+                  <p className="sl-desc">동기화 링크를 다른 기기의 브라우저에서 열면 연결됩니다. 링크에는 토큰이 포함되므로 비밀번호처럼 보관하세요.</p>
+                  <button type="button" className="btn btn-primary" onClick={async()=>{try{await navigator.clipboard.writeText(makeSyncURL());setSyncMsg("동기화 링크를 복사했어요.");}catch(_){setSyncMsg("복사하지 못했어요. 이 기기의 브라우저에서 다시 시도해 주세요.");}}}>동기화 링크 복사</button>
+                </div>}
               </div>
               <div className="modal-foot">
-                {cloudBin&&<button type="button" className="btn btn-ghost is-danger" onClick={function(){setCloudKey("");setCloudBin("");localStorage.removeItem(CLOUD_KEY_LS);localStorage.removeItem(CLOUD_BIN_LS);setSyncMsg("");}}>연결 해제</button>}
+                {cloudEnabled()&&<button type="button" className="btn btn-ghost is-danger" disabled={cloudBusy} onClick={()=>{disconnectCloud();setCloudKey("");setSyncMsg("이 기기의 연결만 해제했습니다. 저장된 일정은 유지돼요.");}}>연결 해제</button>}
                 <span className="foot-spacer"/>
-                <button type="button" className="btn btn-ghost" onClick={function(){setCloudModal(false);}}>닫기</button>
-                {!cloudBin
-                  ?<button type="button" className="btn btn-primary" onClick={async function(){
-                      if(!cloudKey.trim())return;
-                      setSyncMsg("설정 중...");
-                      var id=await cloudInit(cloudKey.trim());
-                      if(id){setCloudBin(id);setSyncMsg("연결됨");setCloudModal(false);}
-                      else setSyncMsg("오류: 키를 확인하세요");
-                    }}>연결하기</button>
-                  :<button type="button" className="btn btn-primary" onClick={async function(){setSyncMsg("동기화 중...");await cloudPull();window.location.reload();}}>지금 동기화</button>}
+                <button type="button" className="btn btn-ghost" disabled={cloudBusy} onClick={()=>setCloudModal(false)}>닫기</button>
+                {!connected?<button type="button" className="btn btn-primary" disabled={cloudBusy||!cloudRepo.trim()||!cloudKey.trim()} onClick={()=>connectGitHub(cloudRepo,cloudKey)}>{cloudBusy?"연결 중...":"연결하기"}</button>
+                  :<button type="button" className="btn btn-primary" disabled={cloudBusy} onClick={async()=>{
+                    setCloudBusy(true);setSyncMsg("동기화 중...");
+                    try{if(!await cloudPushNow(false)||!await cloudPull())throw new Error(cloudError()||"동기화하지 못했어요. 잠시 후 다시 시도해 주세요.");window.location.reload();}
+                    catch(error){setSyncMsg(error.message);setCloudBusy(false);}
+                  }}>지금 동기화</button>}
               </div>
             </div>
           </div>
