@@ -901,7 +901,7 @@
       }
       return cloudRecord(record);
     }
-    async function cloudInit(repo,token){
+    async function cloudInit(repo,token,localOnly=false){
       if(_cloudPushing||_cloudPulling){cloudFail(new Error("동기화 중이에요. 잠시 후 다시 연결해 주세요."));return null;}
       const previous=cloudConfig(),generation=++_cloudGeneration;
       const c={kind:"github",repo:String(repo||"").trim(),token:String(token||"").trim()};
@@ -915,7 +915,7 @@
         const local=cloudLocal(),sent=new Map(ALL_KEYS.map(k=>[k,cloudStored(k)])),dirty=new Set(_cloudDirty),bases=new Map(_cloudTaskBase);
         let source=local;
         const legacyKey=cloudStored(CLOUD_KEY_LS),legacyBin=cloudStored(CLOUD_BIN_LS);
-        if(legacyKey&&legacyBin){const legacy=await cloudRead({kind:"legacy",key:legacyKey,bin:legacyBin});source=cloudMergeConnect(legacy.record,local,bases,dirty);}
+        if(legacyKey&&legacyBin&&!localOnly){const legacy=await cloudRead({kind:"legacy",key:legacyKey,bin:legacyBin});source=cloudMergeConnect(legacy.record,local,bases,dirty);}
         let merged;
         for(let attempt=0;attempt<3;attempt++){
           const latest=await cloudRead(c);cloudCurrent(previous,generation);merged=cloudMergeConnect(latest.record,source,bases,dirty);
@@ -2518,11 +2518,19 @@
         );
       }
 
-      async function connectGitHub(repo,token){
+      function saveLocalBackup(){
+        const url=URL.createObjectURL(new Blob([JSON.stringify(cloudLocal(),null,2)+"\n"],{type:"application/json"}));
+        const link=document.createElement("a");
+        link.href=url;link.download="weekboard-backup-"+fmtDK(new Date())+".json";link.click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+      }
+
+      async function connectGitHub(repo,token,localOnly=false){
         setCloudBusy(true);
         setSyncMsg("기존 일정을 GitHub로 연결하는 중...");
         try{
-          const connected=await cloudInit(repo,token);
+          if(localOnly)saveLocalBackup();
+          const connected=await cloudInit(repo,token,localOnly);
           if(!connected)throw new Error(cloudError()||"연결하지 못했습니다. 저장소와 토큰을 확인해 주세요.");
           setCloudRepo(connected);
           setCloudKey("");
@@ -2535,6 +2543,7 @@
         if(!cloudModal)return null;
         const connected=cloudGitHubEnabled();
         const canUseMoneyBoard=localStorage.getItem("mb_gh_repo")==="ImH247/moneyboard"&&!!localStorage.getItem("mb_gh_token");
+        const legacyUnavailable=!connected&&!!localStorage.getItem(CLOUD_BIN_LS)&&syncMsg.includes("기존 JSONBin")&&syncMsg.includes("못했");
         return (
           <div className="modal-backdrop" onClick={()=>{if(!cloudBusy)setCloudModal(false);}}>
             <div className="modal modal-cloud" role="dialog" aria-modal="true" aria-labelledby="cloud-title" onClick={e=>e.stopPropagation()}>
@@ -2557,6 +2566,10 @@
                   <p className="modal-text">이 저장소의 Contents 읽기·쓰기 권한이 있는 기존 토큰을 사용할 수 있어요. 공개 저장소에는 연결하지 않습니다.</p>
                 </>}
                 {syncMsg&&<p className="sync-msg" role="status">{syncMsg}</p>}
+                {legacyUnavailable&&<div className="sync-link">
+                  <p className="sl-desc">JSONBin의 최신 내용을 읽을 수 없어요. 현재 이 기기에 보이는 일정·메모를 백업한 뒤 GitHub로 연결할 수 있습니다. 다른 기기에서만 수정한 내용은 포함되지 않을 수 있어요.</p>
+                  <button type="button" className="btn btn-primary" disabled={cloudBusy||(!cloudKey.trim()&&!(canUseMoneyBoard&&cloudRepo.trim().toLowerCase()==="imh247/moneyboard"))} onClick={()=>connectGitHub(cloudRepo,cloudKey||(canUseMoneyBoard?localStorage.getItem("mb_gh_token"):""),true)}>이 기기의 일정 백업 후 연결</button>
+                </div>}
                 {connected&&<div className="sync-link">
                   <div className="sl-title"><Icon name="link" size={15}/>다른 기기 연결</div>
                   <p className="sl-desc">동기화 링크를 다른 기기의 브라우저에서 열면 연결됩니다. 링크에는 토큰이 포함되므로 비밀번호처럼 보관하세요.</p>
